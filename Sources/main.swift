@@ -567,6 +567,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDeleg
                 add(tracks, "자막 끄기", #selector(toggleCaptions), key: "c", modifiers: [], target: self)
             }
             tracks.addItem(.separator())
+            let languageItem = tracks.addItem(withTitle: "기본 언어", action: nil, keyEquivalent: "")
+            let languages = NSMenu(title: languageItem.title)
+            languageItem.submenu = languages
+            let others = NSMenu(title: "기타 언어")
+            for (menu, codes) in [(languages, StreamLanguage.common), (others, StreamLanguage.others)] {
+                for code in codes {
+                    let option = add(menu, StreamLanguage.title(code), #selector(chooseDefaultLanguage(_:)), target: self)
+                    option.representedObject = StreamLanguage(kind: kind, code: code)
+                }
+            }
+            languages.addItem(withTitle: others.title, action: nil, keyEquivalent: "").submenu = others
+            tracks.addItem(.separator())
             for (step, key) in [(-1, "["), (1, "]"), (0, "")] {
                 let title = step == 0 ? "싱크 초기화" : "싱크 " + kind.delayText(Double(step) * kind.syncStep)
                 let item = add(tracks, title, #selector(changeSync(_:)), key: key,
@@ -731,6 +743,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDeleg
         window.toggleFullScreen(nil)
     }
     @objc private func toggleCaptions() { session.toggleCaptions() }
+    @objc private func chooseDefaultLanguage(_ sender: NSMenuItem) {
+        guard let option = sender.representedObject as? StreamLanguage else { return }
+        session.setDefaultLanguage(option.code, for: option.kind)
+    }
     @objc private func chooseSubtitleSize(_ sender: NSMenuItem) {
         if let size = sender.representedObject as? SubtitleSize { session.subtitleSize = size }
     }
@@ -817,6 +833,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDeleg
         }
         if item.keyEquivalentModifierMask.isEmpty && !item.keyEquivalent.isEmpty && NSApp.keyWindow !== window { return false }
         if item.action == #selector(associate(_:)) { return !associatingFiles }
+        if let option = item.representedObject as? StreamLanguage {
+            item.state = option.code == session.defaultLanguage(for: option.kind) ? .on : .off
+            return true
+        }
         if let size = item.representedObject as? SubtitleSize {
             item.state = size == session.subtitleSize ? .on : .off
             return true

@@ -20,9 +20,27 @@ enum StreamKind: String, Identifiable, CaseIterable {
         String(format: self == .audio ? "%+.2f초" : "%+.1f초", seconds)
     }
     var trackProperty: String { self == .audio ? "aid" : "sid" }
-    var ordinalKey: String { "streamOrdinal." + rawValue }
-    var languageKey: String { "streamLanguage." + rawValue }
-    var disabledKey: String { "streamDisabled." + rawValue }
+    var defaultLanguageKey: String { "defaultLanguage." + rawValue }
+}
+
+private struct StreamChoice {
+    var index: Int?
+    var language: Locale.Language?
+    var disabled = false
+}
+
+struct StreamLanguage {
+    let kind: StreamKind
+    let code: String
+
+    private static let korean = Locale(identifier: "ko")
+    static func title(_ code: String) -> String {
+        code.isEmpty ? "자동" : korean.localizedString(forLanguageCode: code) ?? code
+    }
+    static let common = ["", "ko", "ja", "en", "zh"]
+    static let others = Locale.LanguageCode.isoLanguageCodes.map(\.identifier)
+        .filter { ($0.count == 2 || ["yue", "fil"].contains($0)) && !common.contains($0) }
+        .sorted { title($0).localizedStandardCompare(title($1)) == .orderedAscending }
 }
 
 enum SubtitleSize: String, CaseIterable {
@@ -93,7 +111,7 @@ final class PlayerSession: ObservableObject {
     @Published private(set) var playing = false
     @Published private(set) var volume: Double
     static let brightnessRange = 1...10
-    @Published private var hdrBrightness: Int
+    @Published private var hdrBrightness = 1
     @Published private(set) var sourceIsHDR = false
     var videoBrightness: Int { sourceIsHDR ? hdrBrightness : 1 }
     @Published var subtitleSize: SubtitleSize {
@@ -103,6 +121,7 @@ final class PlayerSession: ObservableObject {
         }
     }
     @Published private(set) var streams: [MediaStream] = []
+    @Published private var defaultLanguages: [StreamKind: String] = [:]
     @Published private(set) var subtitleDelay = 0.0
     @Published private(set) var audioDelay = 0.0
     @Published var panel: PlaybackPanel? { didSet { windowStateChanged?() } }
@@ -161,12 +180,12 @@ final class PlayerSession: ObservableObject {
     private var endState = EndState.none
     private var manualSubs: [URL: [URL]] = [:]
     private var pendingSubtitles = [(url: URL, select: Bool)]()
+    private var streamChoices: [StreamKind: StreamChoice] = [:]
     private var explicitTrackIDs: [StreamKind: Int] = [:]
     private var fileTicket = 0
     private static let volumeKey = "playbackVolume"
     private static let beforeMuteKey = "volumeBeforeMute"
     private static let subtitleSizeKey = "subtitleSize"
-    private static let brightnessKey = "videoBrightnessMultiplier"
     private let defaults: UserDefaults
     private var sidecarsReady = false
 
@@ -176,11 +195,12 @@ final class PlayerSession: ObservableObject {
         let initialVolume = 0.68
         defaults.register(defaults: [Self.volumeKey: initialVolume, Self.beforeMuteKey: initialVolume])
         volume = defaults.double(forKey: Self.volumeKey)
-        let savedBrightness = defaults.integer(forKey: Self.brightnessKey)
-        hdrBrightness = Self.brightnessRange.contains(savedBrightness) ? savedBrightness : 1
         subtitleSize = defaults.string(forKey: Self.subtitleSizeKey).flatMap(SubtitleSize.init(rawValue:)) ?? .normal
         do { engine = try VideoEngine.make() }
         catch { engine = nil; notice = error.localizedDescription }
+        for kind in StreamKind.allCases {
+            defaultLanguages[kind] = defaults.string(forKey: kind.defaultLanguageKey)
+        }
     }
 
     func start(opening urls: [URL]) {
@@ -428,7 +448,6 @@ final class PlayerSession: ObservableObject {
     func setVideoBrightness(_ multiplier: Int) {
         guard sourceIsHDR, Self.brightnessRange.contains(multiplier), multiplier != hdrBrightness else { return }
         hdrBrightness = multiplier
-        defaults.set(multiplier, forKey: Self.brightnessKey)
     }
     func setVolume(_ value: Double) {
         guard value.isFinite else { return }
@@ -447,28 +466,49 @@ final class PlayerSession: ObservableObject {
     func toggleMute() {
         setVolume(volume > 0 ? 0 : defaults.double(forKey: Self.beforeMuteKey))
     }
-    private func ordinal(for kind: StreamKind, count: Int) -> Int {
-        let saved = defaults.integer(forKey: kind.ordinalKey)
-        return saved > 0 && saved <= count ? saved : 1
+    func defaultLanguage(for kind: StreamKind) -> String {
+        defaultLanguages[kind] ?? ""
     }
 
-    private func preferredTrack(in options: [MediaStream], ordinal: Int) -> MediaStream {
-        let remembered = options[ordinal - 1]
-        let kind = remembered.kind
+    func setDefaultLanguage(_ code: String, for kind: StreamKind) {
+        if code.isEmpty {
+            defaults.removeObject(forKey: kind.defaultLanguageKey)
+            defaultLanguages[kind] = nil
+        } else {
+            guard let language = LocalMedia.language(from: code)?.languageCode?.identifier else { return }
+            defaults.set(language, forKey: kind.defaultLanguageKey)
+            defaultLanguages[kind] = language
+        }
+        streamChoices[kind] = nil
+        explicitTrackIDs[kind] = nil
+        if loaded, let rows = engine?.trackList() { applyStreamChoices(to: rows) }
+    }
+
+    private func preferredTrack(in options: [MediaStream]) -> MediaStream {
+        let kind = options[0].kind
         if let id = explicitTrackIDs[kind], let chosen = options.first(where: { $0.id == id }) { return chosen }
-        var candidates = options
-        if let saved = defaults.string(forKey: kind.languageKey), let code = Locale.Language(identifier: saved).languageCode {
-            let matches = options.filter { $0.language?.languageCode == code }
-            if !matches.isEmpty {
-                let exact = matches.filter { $0.language?.minimalIdentifier == saved }
-                candidates = exact.isEmpty ? matches : exact
-            }
+        func firstChoice(_ tracks: [MediaStream]) -> MediaStream? {
+            if kind == .subtitle, let external = tracks.first(where: { $0.externalURL != nil }) { return external }
+            return tracks.first
         }
-        let byOrdinal = candidates.first { $0.id == remembered.id } ?? candidates[0]
-        if kind == .subtitle, byOrdinal.externalURL == nil {
-            return candidates.first { $0.externalURL != nil } ?? byOrdinal
+        // An explicit choice follows the playlist, even if the next file reorders its tracks.
+        if let choice = streamChoices[kind] {
+            let previous = choice.index.flatMap { options.indices.contains($0) ? options[$0] : nil }
+            if let language = choice.language, let code = language.languageCode {
+                let matches = options.filter { $0.language?.languageCode == code }
+                let exact = matches.filter { $0.language?.minimalIdentifier == language.minimalIdentifier }
+                let candidates = exact.isEmpty ? matches : exact
+                if let track = firstChoice(candidates) {
+                    if track.externalURL == nil, let previous, candidates.contains(previous) { return previous }
+                    return track
+                }
+            } else if let previous { return previous }
         }
-        return byOrdinal
+        if let code = defaultLanguages[kind],
+           let track = firstChoice(options.filter { $0.language?.languageCode?.identifier == code }) {
+            return track
+        }
+        return firstChoice(options) ?? options[0]
     }
 
     private func mediaStreams(from rows: [[String: Any]]) -> [MediaStream] {
@@ -482,16 +522,15 @@ final class PlayerSession: ObservableObject {
         for kind in StreamKind.allCases {
             let options = tracks.filter { $0.kind == kind }
             guard !options.isEmpty else { continue }
-            let number = ordinal(for: kind, count: options.count)
-            let disabled = defaults.bool(forKey: kind.disabledKey)
-            let target = disabled ? -1 : preferredTrack(in: options, ordinal: number).id
+            let disabled = streamChoices[kind]?.disabled == true
+            let target = disabled ? -1 : preferredTrack(in: options).id
             if (options.first(where: \.selected)?.id ?? -1) != target {
                 guard engine?.selectTrack(target, property: kind.trackProperty) == true else { continue }
                 for i in values.indices where values[i].kind == kind { values[i].selected = values[i].id == target }
             }
             // External subtitles can add the saved slot after the embedded tracks arrive.
-            if !disabled, kind == .audio || sidecarsReady, number != defaults.integer(forKey: kind.ordinalKey) {
-                defaults.set(number, forKey: kind.ordinalKey)
+            if !disabled, kind == .audio || sidecarsReady, let index = streamChoices[kind]?.index, index >= options.count {
+                streamChoices[kind]?.index = 0
             }
         }
         if values != streams { streams = values }
@@ -505,19 +544,21 @@ final class PlayerSession: ObservableObject {
         let index = choices.firstIndex { $0.id == id }
         guard loaded, id < 0 || index != nil else { return false }
         guard engine?.selectTrack(id, property: kind.trackProperty) == true else { show("스트림을 전환할 수 없습니다."); return false }
+        var choice = streamChoices[kind, default: StreamChoice()]
         if let index, rememberTrack {
-            defaults.set(index + 1, forKey: kind.ordinalKey)
-            if let language = choices[index].language { defaults.set(language.minimalIdentifier, forKey: kind.languageKey) }
+            choice.index = index
+            choice.language = choices[index].language
             explicitTrackIDs[kind] = id
         }
-        defaults.set(id < 0, forKey: kind.disabledKey)
+        choice.disabled = id < 0
+        streamChoices[kind] = choice
         if let rows = engine?.trackList() { applyStreamChoices(to: rows) }
         return true
     }
     func toggleCaptions() {
         let subs = streams.filter { $0.kind == .subtitle }
         guard !subs.isEmpty else { showFeedback("자막 없음"); return }
-        let preferred = preferredTrack(in: subs, ordinal: ordinal(for: .subtitle, count: subs.count))
+        let preferred = preferredTrack(in: subs)
         let id = subs.contains(where: \.selected) ? -1 : preferred.id
         if selectStream(.subtitle, id: id, in: subs, rememberTrack: false) {
             showFeedback(id < 0 ? "자막 끔" : "자막 켬 · \(preferred.title)")
@@ -586,6 +627,12 @@ final class PlayerSession: ObservableObject {
         let subtitles = input.map(\.standardizedFileURL).filter(LocalMedia.isSubtitle)
         guard let first = files.first else { addSubtitles(subtitles); return }
         folderScan?.cancel()
+        // Finder can reopen an item that is already in the current playlist.
+        let listed = Set(clips.map(\.url))
+        if !files.allSatisfy(listed.contains) {
+            streamChoices.removeAll()
+            hdrBrightness = 1
+        }
         let clip = Clip(file: first)
         clips = [clip]; select(clip)
         pendingSubtitles = subtitles.map { ($0, true) }

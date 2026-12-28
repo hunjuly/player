@@ -551,6 +551,18 @@ private struct StreamPanel: View {
         session.setDelay(kind, seconds: delay + seconds)
     }
 
+    private func languages(_ codes: [String]) -> some View {
+        ForEach(codes, id: \.self) { code in
+            Button { session.setDefaultLanguage(code, for: kind) } label: {
+                if session.defaultLanguage(for: kind) == code {
+                    Label(StreamLanguage.title(code), systemImage: "checkmark")
+                } else {
+                    Text(StreamLanguage.title(code))
+                }
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             Text("\(kind.title) 스트림").font(.headline)
@@ -563,6 +575,15 @@ private struct StreamPanel: View {
                     }
                 }
             }.frame(height: min(174, CGFloat(rows.count + 1) * 30))
+            HStack {
+                Text("기본 언어")
+                Menu(StreamLanguage.title(session.defaultLanguage(for: kind))) {
+                    languages(StreamLanguage.common)
+                    Menu("기타 언어") { languages(StreamLanguage.others) }
+                }
+                .accessibilityLabel("\(kind.title) 기본 언어")
+                .accessibilityValue(StreamLanguage.title(session.defaultLanguage(for: kind)))
+            }
             if kind == .subtitle {
                 Button(action: session.chooseSubtitles) {
                     Text("외부 자막 열기").frame(maxWidth: .infinity)
